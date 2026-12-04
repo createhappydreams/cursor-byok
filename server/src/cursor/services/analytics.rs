@@ -24,6 +24,16 @@ const AGENT_RETRIES_GATE: &str = "nal_agent_retries";
 /// frame is written to a stream nobody reads, which is what the client reports as
 /// "No first token received within Ns".
 const LOCAL_LOOP_GATE: &str = "agent_host_local_loop";
+/// The "Agents window" (internally `molten`) runs turns in a separate
+/// `agent-host-daemon` process instead of the extension host. That daemon does not
+/// read Electron's `http.proxy`; it only honours `HTTPS_PROXY` from its own
+/// environment, which a user-launched Cursor never has. Its requests therefore go
+/// straight to the Cursor backend, carrying this server's opaque model id, and the
+/// backend answers `ERROR_BAD_MODEL_NAME` ("Model Not Available / Unknown model ID").
+/// The proxy port is chosen at runtime, so an environment variable cannot be pinned
+/// either. Keeping the gate closed keeps turns on the extension host, which does
+/// respect `http.proxy`.
+const MOLTEN_WINDOW_GATE: &str = "molten_agents_window";
 const LOCAL_RULE: &str = "local_enabled";
 
 #[derive(Clone, PartialEq, Message)]
@@ -106,12 +116,21 @@ fn local_response() -> Result<Response<Body>> {
     Ok(response)
 }
 
-/// Forces the two gates this server depends on: agent retries stay on, and the
-/// local-loop agent runtime stays off so the harness keeps using the
-/// `agent.v1.AgentService` stream this server serves.
+/// Gates this server depends on: agent retries stay on, the local-loop agent runtime
+/// stays off so the harness keeps using the `agent.v1.AgentService` stream this server
+/// serves, and the Agents window stays off so turns keep running in the extension
+/// host (the only place that honours `http.proxy`).
+const MANAGED_GATES: [(&str, bool); 3] = [
+    (AGENT_RETRIES_GATE, true),
+    (LOCAL_LOOP_GATE, false),
+    (MOLTEN_WINDOW_GATE, false),
+];
+
 fn patch_gates(config: &mut Value) -> Result<()> {
-    let retries_key = statsig_key(config, AGENT_RETRIES_GATE);
-    let local_loop_key = statsig_key(config, LOCAL_LOOP_GATE);
+    let keys: Vec<(String, bool)> = MANAGED_GATES
+        .iter()
+        .map(|(name, value)| (statsig_key(config, name), *value))
+        .collect();
     let root = config
         .as_object_mut()
         .ok_or_else(|| Error::Protocol("Statsig bootstrap config must be an object".into()))?;
@@ -120,12 +139,14 @@ fn patch_gates(config: &mut Value) -> Result<()> {
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or_else(|| Error::Protocol("Statsig feature_gates must be an object".into()))?;
-    gates.insert(retries_key.clone(), gate(&retries_key, true));
-    gates.insert(local_loop_key.clone(), gate(&local_loop_key, false));
+    for (key, value) in &keys {
+        gates.insert(key.clone(), gate(key, *value));
+    }
     tracing::info!(
-        agent_retries_gate = %retries_key,
-        local_loop_gate = %local_loop_key,
-        "patched Statsig gates: agent retries on, local-loop agent runtime off"
+        agent_retries_gate = %keys[0].0,
+        local_loop_gate = %keys[1].0,
+        molten_window_gate = %keys[2].0,
+        "patched Statsig gates: agent retries on, local-loop runtime and Agents window off"
     );
     Ok(())
 }
@@ -193,4 +214,46 @@ fn encode_unary(message: &impl Message, framed: bool) -> Bytes {
     output.put_u32(payload.len() as u32);
     output.extend_from_slice(&payload);
     output.freeze()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate_value(config: &Value, key: &str) -> Value {
+        config["feature_gates"]
+            .as_object()
+            .and_then(|gates| gates.get(key))
+            .unwrap_or_else(|| panic!("gate {key} missing"))["value"]
+            .clone()
+    }
+
+    #[test]
+    fn patched_gates_disable_both_non_extension_runtimes() {
+        let mut config = json!({ "hash_used": "djb2", "feature_gates": {} });
+        patch_gates(&mut config).expect("gates are patched");
+        assert_eq!(gate_value(&config, &djb2(AGENT_RETRIES_GATE)), json!(true));
+        assert_eq!(gate_value(&config, &djb2(LOCAL_LOOP_GATE)), json!(false));
+        assert_eq!(gate_value(&config, &djb2(MOLTEN_WINDOW_GATE)), json!(false));
+        assert_eq!(
+            hash_used_gate_name(&config, &djb2(MOLTEN_WINDOW_GATE)),
+            djb2(MOLTEN_WINDOW_GATE)
+        );
+    }
+
+    #[test]
+    fn patched_gates_keep_plain_names_when_hashing_is_unknown() {
+        let mut config = json!({ "hash_used": "none", "feature_gates": {} });
+        patch_gates(&mut config).expect("gates are patched");
+        assert_eq!(gate_value(&config, MOLTEN_WINDOW_GATE), json!(false));
+        assert_eq!(gate_value(&config, LOCAL_LOOP_GATE), json!(false));
+    }
+
+    fn hash_used_gate_name(config: &Value, key: &str) -> String {
+        config["feature_gates"]
+            .as_object()
+            .and_then(|gates| gates.get(key))
+            .map(|gate| gate["name"].as_str().unwrap_or_default().to_owned())
+            .unwrap_or_default()
+    }
 }
