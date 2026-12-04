@@ -260,6 +260,31 @@ async fn bidi_handler(
         true
     } else if registry.upstream(&decoded.request_id).await {
         false
+    } else if decoded.seqno <= 1 {
+        // Cursor 3.32.25 opens the bidi stream with a handshake frame that carries no
+        // model; the model arrives with the run request that follows. Rejecting the
+        // opening frame is fatal on the client side ("bidiAppend failed with
+        // non-retryable error for seqno 1"), so the run request never gets served and
+        // the turn dies as "Stream ended without turnEnded". Accept it as a no-op and
+        // let the next frame pick the route.
+        tracing::info!(
+            request_id = decoded.request_id,
+            seqno = decoded.seqno,
+            "accepting opening BidiAppend that carries no model yet"
+        );
+        trace.resume();
+        trace.request(
+            "bidi_request",
+            body,
+            trace_outcome(trace_metadata, true, "opening_handshake", None),
+        );
+        let mut response = Response::new(axum::body::Body::empty());
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/proto"),
+        );
+        return Ok(response);
     } else {
         trace.resume();
         trace.request(
